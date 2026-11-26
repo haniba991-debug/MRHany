@@ -244,7 +244,10 @@ export class AgentOrchestrator {
     return { primarySkill: "ChatSkill", needsExcelBoq: false };
   }
 
-  public async execute(req: AgentTaskRequest): Promise<AgentTaskResponse> {
+  public async execute(
+    req: AgentTaskRequest,
+    options?: { photoInspectionWord?: boolean }
+  ): Promise<AgentTaskResponse> {
     const hasArabicChars = /[\u0600-\u06FF]/.test(req.prompt || "");
     const lang: "ar" | "en" = hasArabicChars ? "ar" : req.language || "ar";
     const isRtl = lang === "ar";
@@ -504,6 +507,7 @@ ${activeChunks}`;
         history: memoryAwareHistory,
         fileBase64: req.fileBase64,
         fileMimeType: req.fileMimeType,
+        ...(primarySkill === "WordSkill" && options?.photoInspectionWord && { photoInspectionWord: true }),
       });
 
       return {

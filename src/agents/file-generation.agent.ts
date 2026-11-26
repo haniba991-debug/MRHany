@@ -156,7 +156,9 @@ export class FileGenerationAgent {
     history?: Array<{ role: "user" | "model"; content: string }>;
     fileBase64?: string;
     fileMimeType?: string;
+    photoInspectionWord?: boolean;
   }): Promise<FileAgentExecutionResult> {
+    const photoInspectionWord = params.fileType === "word" && params.photoInspectionWord === true;
     const isAr = params.language === "ar" || /[\u0600-\u06FF]/.test(params.prompt);
     const targetLang: "ar" | "en" = isAr ? "ar" : "en";
     const skillMap: Record<SupportedFileFormat, string> = {
@@ -225,6 +227,8 @@ export class FileGenerationAgent {
       const promptForAttempt =
         attempt === 1
           ? cleanPrompt
+          : photoInspectionWord
+            ? `${cleanPrompt}\n[VALIDATION FIX: Previous attempt failed with "${lastError}". Correct the document structure without adding unsupported findings. Zero inspection rows are valid when none are supported.]`
           : `${cleanPrompt}\n[IMPORTANT VALIDATION FIX REQUIRED: Previous attempt failed with "${lastError}". Ensure all required tables, rows, and working "=...{ROW}" Excel formulas are included.]`;
 
       const { spec, modelUsed, tokensUsed } = await serverGemini.generateStructuredFileSpec({
@@ -234,6 +238,7 @@ export class FileGenerationAgent {
         conversationContext,
         imageBase64: params.fileBase64,
         imageMimeType: params.fileMimeType,
+        ...(photoInspectionWord && { photoInspectionWord: true }),
       });
       totalTokens += tokensUsed;
 

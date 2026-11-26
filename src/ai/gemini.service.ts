@@ -547,6 +547,7 @@ Analyze the uploaded image with precision: describe contents, extract all visibl
     conversationContext?: string;
     imageBase64?: string;
     imageMimeType?: string;
+    photoInspectionWord?: boolean;
   }): Promise<{ spec: any; modelUsed: string; tokensUsed: number }> {
     const ai = this.getClient();
     const primaryModel = params.fileType === "boq" ? "gemini-4-argon" : "gemini-3.8-flash";
@@ -736,6 +737,10 @@ Include 5 to 7 detailed slides, key metrics, a summary data table on at least on
     }
 
     // Word (DOCX) or PDF structured report
+    const inspectionRowsInstruction = params.fileType === "word" && params.photoInspectionWord
+      ? `   - For this photo inspection, tableRows must contain exactly the number of distinct, supported observations from the CURRENT batch. Include the corresponding photo number(s) for each row. There is no minimum or target row count.
+   - If the analysis explicitly found no visible defects or no supported observations, set tableRows to [] and state the applicable result in executiveSummary. Absence of evidence is not confirmation that there are no defects. Do not pad, invent, or drop observations to reach a certain count. Never invent room, location or reference identifiers.`
+      : "   - A comprehensive inspection/data table (tableTitle, tableHeaders, and 5 to 8 detailed tableRows).";
     const docPrompt = `You are Mr. Hany's Senior Technical & Executive Document Architect.
 Write a comprehensive, custom-tailored ${params.fileType.toUpperCase()} document specification specifically for:
 USER REQUEST: "${params.prompt}"
@@ -749,7 +754,7 @@ CRITICAL REQUIREMENTS:
    - Specific title, subtitle, referenceNumber, and departmentOrLocation.
    - Detailed executiveSummary.
    - 3 to 4 structured sections with rich paragraphs and bullet points.
-   - A comprehensive inspection/data table (tableTitle, tableHeaders, and 5 to 8 detailed tableRows).
+${inspectionRowsInstruction}
    - A dedicated notes array and recommendations array.`;
 
     const { result: response, actualModel } = await this.withRetryAndFallback(

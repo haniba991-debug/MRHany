@@ -10,30 +10,13 @@ import { telegramSessionStore } from "./src/bot/telegram-session-store";
 import { IntegrationAuditRunner } from "./src/tests/audit-runner";
 import { logger } from "./src/utils/logger";
 
+import { RATE_LIMIT_WINDOW_MS, rateLimitMiddleware } from "./src/server/rate-limit";
+import { ALLOWED_MIME_PREFIXES } from "./src/server/uploads";
+import { isAuthorizedAdmin } from "./src/server/admin-auth";
+
 dotenv.config({ override: true });
 
-// Simple in-memory rate limiter per IP (Security requirement #14)
-const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
-const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT_MAX_REQ = 45;
 const aiRateLimitMap = new Map<string, { count: number; resetAt: number }>();
-
-function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
-  const ip = req.ip || req.headers["x-forwarded-for"]?.toString() || "local";
-  const now = Date.now();
-  const entry = rateLimitMap.get(ip);
-  if (!entry || now > entry.resetAt) {
-    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-    return next();
-  }
-  entry.count += 1;
-  if (entry.count > RATE_LIMIT_MAX_REQ) {
-    return res.status(429).json({
-      error: "تم تجاوز الحد المسموح به للطلبات في الدقيقة. يرجى الانتظار قليلاً والمحاولة مجدداً.",
-    });
-  }
-  return next();
-}
 
 function aiRateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
   const ip = req.ip || req.headers["x-forwarded-for"]?.toString() || "local";
@@ -51,29 +34,6 @@ function aiRateLimitMiddleware(req: Request, res: Response, next: NextFunction) 
     return res.status(429).json({ error: "تم تجاوز الحد المؤقت لطلبات الذكاء الاصطناعي. حاول بعد دقيقة." });
   }
   return next();
-}
-
-const ALLOWED_MIME_PREFIXES = [
-  "application/pdf",
-  "application/vnd.openxmlformats-officedocument",
-  "application/msword",
-  "application/vnd.ms-excel",
-  "text/plain",
-  "text/csv",
-  "application/json",
-  "image/",
-  "audio/",
-  "video/",
-  "application/octet-stream",
-];
-
-function isAuthorizedAdmin(req: Request): boolean {
-  const expectedSecret = (process.env.ADMIN_SECRET || "").trim();
-  const suppliedSecret = (req.header("authorization") || "").replace(/^Bearer\s+/i, "").trim();
-  if (expectedSecret.length < 32 || expectedSecret.startsWith("REPLACE_") || !suppliedSecret) return false;
-  const expected = Buffer.from(expectedSecret, "utf8");
-  const supplied = Buffer.from(suppliedSecret, "utf8");
-  return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
 }
 
 export async function createApp() {
