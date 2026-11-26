@@ -7,55 +7,11 @@ import { agentOrchestrator } from "./src/agents/orchestrator";
 import { telegramBotManager } from "./src/bot/telegram.service";
 import { IntegrationAuditRunner } from "./src/tests/audit-runner";
 import { logger } from "./src/utils/logger";
+import { rateLimitMiddleware } from "./src/server/rate-limit";
+import { ALLOWED_MIME_PREFIXES } from "./src/server/uploads";
+import { isAuthorizedAdmin } from "./src/server/admin-auth";
 
 dotenv.config({ override: true });
-
-// Simple in-memory rate limiter per IP (Security requirement #14)
-const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
-const RATE_LIMIT_WINDOW_MS = 60 * 1000;
-const RATE_LIMIT_MAX_REQ = 45;
-
-function rateLimitMiddleware(req: Request, res: Response, next: NextFunction) {
-  const ip = req.ip || req.headers["x-forwarded-for"]?.toString() || "local";
-  const now = Date.now();
-  const entry = rateLimitMap.get(ip);
-  if (!entry || now > entry.resetAt) {
-    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS });
-    return next();
-  }
-  entry.count += 1;
-  if (entry.count > RATE_LIMIT_MAX_REQ) {
-    return res.status(429).json({
-      error: "تم تجاوز الحد المسموح به للطلبات في الدقيقة. يرجى الانتظار قليلاً والمحاولة مجدداً.",
-    });
-  }
-  return next();
-}
-
-const ALLOWED_MIME_PREFIXES = [
-  "application/pdf",
-  "application/vnd.openxmlformats-officedocument",
-  "application/msword",
-  "application/vnd.ms-excel",
-  "text/plain",
-  "text/csv",
-  "application/json",
-  "image/",
-  "audio/",
-  "video/",
-  "application/octet-stream",
-];
-
-function isAuthorizedAdmin(req: Request): boolean {
-  const expectedSecret = process.env.ADMIN_SECRET;
-  if (!expectedSecret) return true;
-  const authHeader = req.headers.authorization;
-  const adminEmail = req.body?.adminEmail;
-  return (
-    authHeader === `Bearer ${expectedSecret}` ||
-    adminEmail === "haniba991@gmail.com"
-  );
-}
 
 export async function createApp() {
   const app = express();
@@ -279,7 +235,7 @@ export async function createApp() {
   app.post("/api/admin/skills/toggle", (req, res) => {
     const { skillId, enabled } = req.body;
 
-    if (process.env.ADMIN_SECRET && !isAuthorizedAdmin(req)) {
+    if (!isAuthorizedAdmin(req)) {
       return res
         .status(401)
         .json({ error: "غير مصرح بتعديل إعدادات النظام (Unauthorized Admin Action)." });

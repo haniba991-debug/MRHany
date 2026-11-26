@@ -85,6 +85,39 @@ export class FileValidator {
     }
   }
 
+  public static async validatePhotoDocx(
+    buffer: Buffer,
+    expectedPhotoCount: number
+  ): Promise<FileValidationResult> {
+    const magic = buffer.subarray(0, 4).toString("hex");
+    const base = {
+      fileType: "docx" as const,
+      byteLength: buffer.length,
+      magicHeaderHex: magic,
+      extractedDetails: "",
+    };
+    if (buffer.length < 512 || magic !== "504b0304" ||
+      !Number.isSafeInteger(expectedPhotoCount) || expectedPhotoCount < 1) {
+      return { ...base, valid: false, error: "Invalid photo DOCX container or expected image count." };
+    }
+    try {
+      // Count the document's rendered occurrences, not its deduplicated ZIP media entries.
+      const { value: html } = await mammoth.convertToHtml({ buffer }, {
+        convertImage: mammoth.images.imgElement(async (image) => {
+          if (!(await image.read("base64")).length) throw new Error("Missing photo payload.");
+          return { src: "photo" };
+        }),
+      });
+      const count = (html.match(/<img\b/g) || []).length;
+      if (count !== expectedPhotoCount) {
+        return { ...base, valid: false, error: `Expected ${expectedPhotoCount} images; found ${count}.` };
+      }
+      return { ...base, valid: true, extractedDetails: `Opened photo DOCX with ${count} image occurrences.` };
+    } catch (err: unknown) {
+      return { ...base, valid: false, error: `Photo DOCX parse failure: ${String(err)}` };
+    }
+  }
+
   public static async validateXlsx(
     buffer: Buffer,
     options?: { requireFormulas?: boolean }

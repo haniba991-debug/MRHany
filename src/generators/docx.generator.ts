@@ -6,6 +6,8 @@ import {
   HeadingLevel,
   Table,
   TableRow,
+  TableLayoutType,
+  VerticalAlign,
   TableCell,
   AlignmentType,
   WidthType,
@@ -15,6 +17,15 @@ import {
   PageNumber,
   ImageRun,
 } from "docx";
+import sharp from "sharp";
+
+interface InspectionPhoto {
+  photoNumber: number;
+  caption?: string;
+  note?: string;
+  imageBase64: string;
+  mimeType?: string;
+}
 
 export interface DocxSpec {
   title: string;
@@ -38,10 +49,77 @@ export interface DocxSpec {
     approvedBy?: string;
   };
   imageBase64?: string;
+  inspectionPhotos?: InspectionPhoto[];
   isRtl?: boolean;
 }
 
 export class DocxGenerator {
+  private static async fitInspectionPhoto(photo: InspectionPhoto): Promise<ImageRun> {
+    const data = Buffer.from(photo.imageBase64, "base64");
+    // Telegram already auto-orients these photos. Fit only the display size.
+    const { width, height, format } = await sharp(data).metadata();
+    if (!width || !height || (format !== "jpeg" && format !== "png")) {
+      throw new Error(`Unsupported image for inspection photo ${photo.photoNumber}`);
+    }
+    const scale = Math.min(1, 255 / width, 195 / height);
+    return new ImageRun({
+      data,
+      type: format === "png" ? "png" : "jpg",
+      transformation: {
+        width: Math.max(1, Math.round(width * scale)),
+        height: Math.max(1, Math.round(height * scale)),
+      },
+    });
+  }
+
+  public static async generatePhotosOnly(photos: InspectionPhoto[], isRtl = false): Promise<Buffer> {
+    if (!photos.length) throw new Error("At least one photo is required");
+    const sections: Array<{ children: Table[] }> = [];
+    for (let offset = 0; offset < photos.length; offset += 4) {
+      const group = photos.slice(offset, offset + 4);
+      const rows: TableRow[] = [];
+      for (let i = 0; i < group.length; i += 2) {
+        const cells: TableCell[] = [];
+        for (const photo of group.slice(i, i + 2)) {
+          cells.push(new TableCell({
+            width: { size: 50, type: WidthType.PERCENTAGE },
+            verticalAlign: VerticalAlign.TOP,
+            margins: { top: 100, bottom: 100, left: 100, right: 100 },
+            children: [
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { after: 60 },
+                children: [await this.fitInspectionPhoto(photo)],
+              }),
+              // A small, ordinary editable Word paragraph without visible text.
+              new Paragraph({
+                alignment: isRtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+                bidirectional: isRtl,
+                spacing: { before: 0, after: 80 },
+                indent: { left: 850, right: 850 },
+                border: { bottom: { color: "64748B", style: BorderStyle.SINGLE, size: 4 } },
+              }),
+            ],
+          }));
+        }
+        if (cells.length === 1) cells.push(new TableCell({
+          width: { size: 50, type: WidthType.PERCENTAGE },
+          children: [new Paragraph("")],
+        }));
+        rows.push(new TableRow({ children: cells, cantSplit: true }));
+      }
+      sections.push({
+        children: [new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          layout: TableLayoutType.FIXED,
+          visuallyRightToLeft: isRtl,
+          rows,
+        })],
+      });
+    }
+    return Packer.toBuffer(new Document({ sections }));
+  }
+
   public static async generate(spec: DocxSpec): Promise<Buffer> {
     const isRtl = Boolean(spec.isRtl);
     const align = isRtl ? AlignmentType.RIGHT : AlignmentType.LEFT;
@@ -315,6 +393,114 @@ export class DocxGenerator {
           rows: [new TableRow({ children: headerCells }), ...dataRows],
         })
       );
+    }
+
+    if (spec.inspectionPhotos?.length) {
+      const photos = spec.inspectionPhotos;
+      const continuations: Array<{ photoNumber: number; note: string }> = [];
+
+      const heading = (text: string) => new Paragraph({
+        heading: HeadingLevel.HEADING_2,
+        pageBreakBefore: true,
+        alignment: align,
+        bidirectional: isRtl,
+        spacing: { before: 0, after: 160 },
+        children: [new TextRun({ text, bold: true, size: 26, color: "0F172A", rightToLeft: isRtl })],
+      });
+
+      const multilineRuns = (value: string) => value.split("\n").map((text, i) =>
+        new TextRun({ text, break: i > 0 ? 1 : undefined, size: 20, rightToLeft: isRtl }),
+      );
+      const photoNumberLabel = (number: number) => isRtl ? `صورة رقم ${number}` : `Photo ${number}`;
+      const noteLabel = isRtl ? "الملاحظة" : "Note";
+
+      for (let offset = 0; offset < photos.length; offset += 4) {
+        // Reserve one physical page per group, independent of earlier report content.
+        children.push(heading(isRtl ? "الصور التوثيقية للملاحظات" : "Photo Evidence"));
+        const group = photos.slice(offset, offset + 4);
+        const rows: TableRow[] = [];
+        for (let i = 0; i < group.length; i += 2) {
+          const cells: TableCell[] = [];
+          for (const photo of group.slice(i, i + 2)) {
+            const note = photo.note?.replace(/\r\n?/g, "\n").trim() || "";
+            let remaining = 140;
+            const lines = note.split("\n");
+            const previewLines: string[] = [];
+            for (const line of lines.slice(0, 3)) {
+              if (remaining <= 0) break;
+              const points = Array.from(line);
+              previewLines.push(points.slice(0, remaining).join(""));
+              remaining -= points.length + 1;
+            }
+            const preview = previewLines.join("\n");
+            if (preview !== note) continuations.push({ photoNumber: photo.photoNumber, note });
+            const displayedNote = preview !== note
+              ? `${preview}… ${isRtl ? "(النص الكامل في ملحق الملاحظات)" : "(full note in appendix)"}`
+              : note || "____________________";
+            const photoLabel = photo.caption || photoNumberLabel(photo.photoNumber);
+
+            cells.push(new TableCell({
+              width: { size: 50, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.TOP,
+              margins: { top: 100, bottom: 100, left: 100, right: 100 },
+              children: [
+                new Paragraph({
+                  alignment: AlignmentType.CENTER,
+                  spacing: { after: 60 },
+                  children: [await this.fitInspectionPhoto(photo)],
+                }),
+                new Paragraph({
+                  alignment: align,
+                  bidirectional: isRtl,
+                  spacing: { after: 80 },
+                  children: [
+                    new TextRun({
+                      text: `${noteLabel} (${photoLabel}): `,
+                      bold: true,
+                      size: 20,
+                      rightToLeft: isRtl,
+                    }),
+                    ...multilineRuns(displayedNote),
+                  ],
+                }),
+              ],
+            }));
+          }
+
+          if (cells.length === 1) cells.push(new TableCell({
+            width: { size: 50, type: WidthType.PERCENTAGE },
+            children: [new Paragraph("")],
+          }));
+          rows.push(new TableRow({ children: cells, cantSplit: true }));
+        }
+
+        children.push(new Table({
+          width: { size: 100, type: WidthType.PERCENTAGE },
+          layout: TableLayoutType.FIXED,
+          visuallyRightToLeft: isRtl,
+          rows,
+        }));
+      }
+
+      if (continuations.length) {
+        children.push(heading(isRtl ? "ملحق الملاحظات الكاملة للصور" : "Full Photo Notes Appendix"));
+        for (const { photoNumber, note } of continuations) {
+          children.push(new Paragraph({
+            alignment: align,
+            bidirectional: isRtl,
+            spacing: { after: 160 },
+            children: [
+              new TextRun({
+                text: `${photoNumberLabel(photoNumber)}: `,
+                bold: true,
+                size: 20,
+                rightToLeft: isRtl,
+              }),
+              ...multilineRuns(note),
+            ],
+          }));
+        }
+      }
     }
 
     // 5. Notes & Recommendations Section

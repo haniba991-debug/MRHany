@@ -1,4 +1,9 @@
 import crypto from "crypto";
+import sharp from "sharp";
+import { serverGemini } from "../ai/gemini.service";
+import { DocxGenerator } from "../generators/docx.generator";
+import { FileValidator } from "../generators/file-validator";
+import { TempFileStorage } from "../generators/file-storage";
 import { Bot, Context, InlineKeyboard, InputFile } from "grammy";
 import { agentOrchestrator } from "../agents/orchestrator";
 import { logger } from "../utils/logger";
@@ -44,8 +49,29 @@ interface TelegramUserSession {
   activeSkill?: string;
   language: "ar" | "en";
   history: Array<{ role: "user" | "model"; content: string }>;
+  batchInspection?: {
+    id: string;
+    chatId: number;
+    photosOnly?: boolean;
+    photos: Array<{ buffer: Buffer; fileName: string; mimeType: string; note?: string }>;
+    totalBytes: number;
+    pendingCaptures: number;
+    processing?: boolean;
+  };
   updatedAt: number;
 }
+
+const photosOnlyAliases = new Set(["photos", "photos-only", "صور فقط", "الصور فقط"]);
+const wordReportAliases = new Set(["word", "docx", "وورد", "تقرير word"]);
+const MAX_BATCH_PHOTOS = 300;
+
+const DEFAULT_ROOM_DEFECTS_REFERENCE = [
+  "عنوان عربي في أعلى المستند: تقرير ملاحظات الغرف مع نطاق أرقام الغرف.",
+  "تخطيط أدلة الصور في شبكة من عمودين وصفين (أربع صور بكل مجموعة)، مع وصف قصير ملاصق لكل صورة.",
+  "كل ملاحظة تربط رقم الغرفة والعنصر/الموقع ووصف العيب بصورة دليل واضحة.",
+  "استخدم عناوين قصيرة بالعربية، واتجاه كتابة من اليمين إلى اليسار، وحدود خفيفة للجداول.",
+  "لا تنقل أرقام الغرف أو أسماء العناصر أو العيوب من التقرير المرجعي؛ استخدم فقط ما يظهر أو ما يكتبه المستخدم في الدفعة الجديدة.",
+].join("\n");
 
 class TelegramBotManager {
   private bot: Bot | null = null;
@@ -69,7 +95,7 @@ class TelegramBotManager {
     recentActivity: [],
   };
 
-  private userSessions = new Map<number, TelegramUserSession>();
+  private userSessions = new Map<number | string, TelegramUserSession>();
 
   public getExecutionMode(): "async" | "sync" {
     return process.env.WEBHOOK_EXECUTION_MODE === "sync" ? "sync" : "async";
@@ -246,7 +272,7 @@ class TelegramBotManager {
 
   private launchPollingSafely(
     botInstance: Bot,
-    me: { username: string; first_name: string },
+    me: { username?: string; first_name: string },
     retryCount: number = 0
   ) {
     if (this.bot !== botInstance || this.isDraining) return;
@@ -726,7 +752,7 @@ class TelegramBotManager {
     });
   }
 
-  private getSession(uid: number): TelegramUserSession {
+  private getSession(uid: number | string): TelegramUserSession {
     const existing = this.userSessions.get(uid);
     if (existing) {
       existing.updatedAt = Date.now();
@@ -742,7 +768,10 @@ class TelegramBotManager {
     if (this.userSessions.size > 2000) {
       const oldestKey = this.userSessions.keys().next().value;
       if (oldestKey !== undefined) {
-        this.userSessions.delete(oldestKey);
+        // Do not evict the active object in the middle of an export.
+        for (const [key, value] of this.userSessions) {
+          if (key !== uid && !value.batchInspection?.processing) { this.userSessions.delete(key); break; }
+        }
       }
     }
     return fresh;
@@ -762,7 +791,343 @@ class TelegramBotManager {
     this.status.recentActivity = [newEntry, ...this.status.recentActivity.slice(0, 19)];
   }
 
+  private isDirectUserChat(ctx: Context): boolean {
+    return Boolean(ctx.from && !ctx.from.is_bot && ctx.chat?.type === "private" && ctx.chat.id === ctx.from.id);
+  }
+
+  private currentInspectionBatch(
+    ctx: Context, session: TelegramUserSession, batch: NonNullable<TelegramUserSession["batchInspection"]>
+  ): boolean {
+    return this.isDirectUserChat(ctx) && ctx.chat?.id === batch.chatId &&
+      this.userSessions.get(ctx.from!.id) === session && session.batchInspection === batch;
+  }
+
+  private sessionKey(ctx: Context): number | string {
+    if (this.isDirectUserChat(ctx)) return ctx.from!.id;
+    return `chat:${ctx.chat!.id}:user:${ctx.from!.id}`;
+  }
+
+  private async clearSession(ctx: Context): Promise<void> {
+    const key = this.sessionKey(ctx);
+    const session = this.userSessions.get(key);
+    if (session?.batchInspection?.processing) {
+      await this.replyWithRetry(ctx, session.language === "en"
+        ? "The photo export is in progress. Retry Clear once it finishes."
+        : "تصدير الصور قيد المعالجة. جرّب مسح الذاكرة بعد انتهائه.");
+      return;
+    }
+    this.userSessions.delete(key);
+    await this.replyWithRetry(ctx, session?.language === "en"
+      ? "✅ Conversation history cleared."
+      : "✅ تم مسح سجل المحادثة والسياق الحالي.");
+  }
+
+  private async captureInspectionPhoto(
+    ctx: Context,
+    session: TelegramUserSession,
+    fileId: string,
+    fileName: string,
+    mimeType: string = "image/jpeg",
+    note?: string
+  ): Promise<void> {
+    const batch = session.batchInspection;
+    if (!batch || !this.currentInspectionBatch(ctx, session, batch)) return;
+    if (batch.processing) {
+      await this.replyWithRetry(ctx, "بدأ تحليل الدفعة بالفعل؛ استنى النتيجة قبل إضافة صور جديدة.");
+      return;
+    }
+    const ar = session.language === "ar";
+    if (batch.photos.length + batch.pendingCaptures >= MAX_BATCH_PHOTOS) {
+      await this.replyWithRetry(ctx, ar
+        ? `حد الدفعة ${MAX_BATCH_PHOTOS} صورة، بما فيها الصور قيد الاستلام. بعد اكتمال الاستلام اكتب /finish.`
+        : `The batch limit is ${MAX_BATCH_PHOTOS} photos, including pending uploads. Use /finish after all receipts arrive.`);
+      return;
+    }
+
+    if (!["image/jpeg", "image/png", "image/webp"].includes(mimeType)) {
+      await this.replyWithRetry(ctx, ar
+        ? "صيغة الصورة غير مدعومة؛ ابعتها JPEG أو PNG أو WebP."
+        : "Unsupported image format. Send a JPEG, PNG, or WebP image.");
+      return;
+    }
+    batch.pendingCaptures++;
+    try {
+      const buffer = await this.downloadTelegramFile(fileId);
+      const optimized = await sharp(buffer, { limitInputPixels: 40_000_000 })
+        .rotate()
+        .resize({ width: 1200, height: 1200, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: 72, mozjpeg: true })
+        .toBuffer();
+      if (!this.currentInspectionBatch(ctx, session, batch)) {
+        await this.replyWithRetry(ctx, ar
+          ? "لم تُضف هذه الصورة لأن الدفعة الأصلية انتهت. أعد إرسالها للدفعة الحالية."
+          : "This photo was not added because its original batch ended. Resend it to the current batch.");
+        return;
+      }
+      if (optimized.length > 768 * 1024) {
+        await this.replyWithRetry(ctx, ar
+          ? "تعذر ضغط الصورة للحجم المناسب. جرّب صورة أصغر أو أقل دقة."
+          : "Could not compress this photo enough. Try a smaller or lower-resolution image.");
+        return;
+      }
+      if (batch.totalBytes + optimized.length > 45 * 1024 * 1024) {
+        await this.replyWithRetry(ctx, ar
+          ? "وصلت الدفعة إلى حد 45 ميجابايت بعد الضغط. لم تُضف هذه الصورة."
+          : "This photo was not added because the batch is capped at 45 MB after compression.");
+        return;
+      }
+      batch.photos.push({ buffer: optimized, fileName: fileName.slice(0, 120), mimeType: "image/jpeg", note: batch.photosOnly ? undefined : note?.slice(0, 500) });
+      batch.totalBytes += optimized.length;
+      await this.replyWithRetry(ctx, ar
+        ? `📸 تم استلام الصورة ${batch.photos.length}/${MAX_BATCH_PHOTOS}.`
+        : `📸 Received photo ${batch.photos.length}/${MAX_BATCH_PHOTOS}.`);
+    } finally {
+      batch.pendingCaptures--;
+    }
+  }
+
+  private async showInspectionFinishChoices(ctx: Context, session: TelegramUserSession): Promise<void> {
+    const batch = session.batchInspection;
+    if (!batch || !this.currentInspectionBatch(ctx, session, batch)) return;
+    const ar = session.language === "ar";
+    const keyboard = new InlineKeyboard().text(
+      ar ? "صور فقط" : "Photos only",
+      `inspection:${batch.id}:photos`
+    );
+    if (!batch.photosOnly) keyboard.text(
+      ar ? "تقرير Word" : "Word report",
+      `inspection:${batch.id}:word`
+    );
+    await this.replyWithRetry(ctx, ar
+      ? (batch.photosOnly
+        ? "هذه دفعة صور فقط. لإنشاء تقرير Word، ابدأ دفعة جديدة بـ /batch."
+        : "اختر صور فقط بدون تحليل، أو تقرير Word بتحليل الصور.")
+      : (batch.photosOnly
+        ? "This is a photos-only batch. Start a new /batch for a Word report."
+        : "Choose photos only (no AI analysis) or a Word report (with image analysis)."),
+      { reply_markup: keyboard });
+  }
+
+  private async processPhotosOnlyBatch(ctx: Context, session: TelegramUserSession): Promise<void> {
+    const batch = session.batchInspection;
+    if (!batch || !this.currentInspectionBatch(ctx, session, batch)) return;
+    const ar = session.language === "ar";
+    if (batch.pendingCaptures > 0) {
+      await this.replyInspectionCapturesPending(ctx, session.language);
+      return;
+    }
+    if (batch.processing || batch.photos.length === 0) {
+      await this.replyWithRetry(ctx, batch.processing
+        ? (ar ? "الدفعة قيد المعالجة الآن." : "This batch is already processing.")
+        : (ar ? "أرسل الصور أولاً، ثم اختر «صور فقط»." : "Send photos first, then choose Photos only."));
+      return;
+    }
+
+    batch.processing = true;
+    // This local-only path intentionally never uses prompts, the orchestrator, or conversation history.
+    try {
+      const buffer = await DocxGenerator.generatePhotosOnly(batch.photos.map((photo, index) => ({
+        photoNumber: index + 1,
+        imageBase64: photo.buffer.toString("base64"),
+      })), ar);
+      const validation = await FileValidator.validatePhotoDocx(buffer, batch.photos.length);
+      if (!validation.valid) throw new Error(validation.error || "Could not validate the photo document");
+      const fileName = ar ? "صور-فقط.docx" : "photos-only.docx";
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      await this.replyDocumentWithRetry(ctx, new InputFile(buffer, fileName));
+      if (this.currentInspectionBatch(ctx, session, batch)) session.batchInspection = undefined;
+    } catch (err: unknown) {
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      batch.processing = false;
+      logger.error("Telegram photos-only DOCX generation failed", {
+        error: err instanceof Error ? err.message : String(err),
+        photoCount: batch.photos.length,
+      });
+      await this.replyWithRetry(ctx, ar
+        ? "تعذر تجهيز الملف الآن. الصور محفوظة مؤقتًا؛ جرّب /finish photos مجددًا أو /cancelbatch للإلغاء."
+        : "Could not prepare the file. Your photos are still in this batch; retry /finish photos or cancel with /cancelbatch.");
+    }
+  }
+
+  private async replyInspectionCapturesPending(ctx: Context, language: "ar" | "en"): Promise<void> {
+    await this.replyWithRetry(ctx, language === "ar"
+      ? "لسه في صور قيد الاستلام. استنى رسائل تأكيد الصور، وبعدها جرّب /finish مرة أخرى."
+      : "Some photos are still uploading. Wait for their receipts, then retry /finish.");
+  }
+
+  private async processWordInspectionBatch(
+    ctx: Context,
+    session: TelegramUserSession
+  ): Promise<void> {
+    const batch = session.batchInspection;
+    if (!batch || !this.currentInspectionBatch(ctx, session, batch)) return;
+    if (batch.pendingCaptures > 0) {
+      await this.replyInspectionCapturesPending(ctx, session.language);
+      return;
+    }
+    if (batch.photos.length === 0) {
+      await this.replyWithRetry(ctx, "لسه ما استلمتش صور. ابعت صورة واحدة أو ألبوم، وبعدها اختار نوع الملف بـ /finish.");
+      return;
+    }
+    if (batch.processing) {
+      await this.replyWithRetry(ctx, "تحليل الصور شغال بالفعل، أول ما يخلص هبعت لك الملف.");
+      return;
+    }
+
+    batch.processing = true;
+    const groupSize = 10;
+    const groupCount = Math.ceil(batch.photos.length / groupSize);
+    let progressMessage: any;
+    let wordSendAttempted = false;
+
+    try {
+      progressMessage = await this.replyWithRetry(
+        ctx,
+        `⏳ بدأت تحليل ${batch.photos.length} صورة على ${groupCount} مجموعات، وبعدها هجهز ملف Word. ممكن ياخد بضع دقائق.`
+      );
+
+      const findings: string[] = [];
+      for (let offset = 0; offset < batch.photos.length; offset += groupSize) {
+        if (offset > 0) await new Promise((resolve) => setTimeout(resolve, 4000));
+        const group = batch.photos.slice(offset, offset + groupSize);
+        const firstIndex = offset + 1;
+        const lastIndex = offset + group.length;
+        const analysis = await serverGemini.analyzeImage({
+          base64Data: group[0].buffer.toString("base64"),
+          mimeType: group[0].mimeType,
+          images: group.map((photo) => ({
+            base64Data: photo.buffer.toString("base64"),
+            mimeType: photo.mimeType,
+          })),
+          isEngineeringMode: true,
+          prompt: `حلل صور المعاينة من رقم ${firstIndex} إلى ${lastIndex}، بالترتيب. ملاحظات المستخدم على الصور (إن وجدت): ${group.map((photo, index) => photo.note ? `الصورة ${firstIndex + index}: ${photo.note}` : "").filter(Boolean).join(" | ") || "لا توجد ملاحظات نصية"}. لكل عيب مرئي اذكر رقم الصورة، رقم الغرفة أو المكان/العنصر إذا ظهر بالصورة أو كتبه المستخدم، وصف الدليل المرئي، درجة الخطورة (منخفضة/متوسطة/عالية)، والتوصية. ميّز بين العيب المؤكد والاحتمال، ولا تخترع أبعادًا أو تفاصيل غير ظاهرة. إذا لم يظهر عيب في صورة فاذكر ذلك. أجب بالعربية وبنقاط منظمة.`,
+        });
+        if (!this.currentInspectionBatch(ctx, session, batch)) return;
+        if (!analysis.text?.trim()) {
+          throw new Error("Word inspection analysis returned no text for a photo group");
+        }
+        findings.push(`نتائج الصور ${firstIndex}-${lastIndex}:\n${analysis.text}`);
+
+        const completed = Math.floor(offset / groupSize) + 1;
+        if (progressMessage && completed < groupCount && completed % 2 === 0) {
+          await ctx.api.editMessageText(
+            ctx.chat!.id,
+            progressMessage.message_id,
+            `⏳ تحليل الصور: ${completed}/${groupCount} مجموعات اكتملت.`
+          ).catch(() => {});
+        }
+      }
+
+      const batchNotes = batch.photos.map((photo, index) =>
+        photo.note ? `الصورة ${index + 1}: ${photo.note}` : ""
+      ).filter(Boolean).join("\n");
+      const reportPrompt = `أنشئ تقرير معاينة Word للصور الحالية فقط بناءً على الأدلة المرئية وملاحظات المستخدم. اربط الملاحظات بأرقام الصور. لا تفترض معلومات عن الغرفة أو الموقع، ولا تضف عيوبًا أو قياسات غير مؤكدة. التقرير أولي وليس اعتمادًا نهائيًا.
+
+نتائج التحليل:
+${findings.join("\n\n")}
+
+ملاحظات المستخدم على الصور الحالية:
+${batchNotes || "لا توجد ملاحظات نصية"}
+
+بنية التقرير فقط:
+${DEFAULT_ROOM_DEFECTS_REFERENCE}`;
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      const generated = await agentOrchestrator.execute({
+        prompt: reportPrompt,
+        language: session.language,
+        explicitSkill: "WordSkill",
+      }, { photoInspectionWord: true });
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+
+      const ar = session.language === "ar";
+      const file = generated.generatedFile;
+      if (!file || file.fileType !== "docx") {
+        throw new Error("Word inspection did not produce a DOCX");
+      }
+      const docxBuffer = await DocxGenerator.generate({
+        ...(file.structuredSpec || {}),
+        isRtl: ar,
+        inspectionPhotos: batch.photos.map((photo, index) => ({
+          photoNumber: index + 1,
+          note: photo.note,
+          imageBase64: photo.buffer.toString("base64"),
+          mimeType: photo.mimeType,
+        })),
+      });
+      const textValidation = await FileValidator.validateDocx(docxBuffer);
+      if (!textValidation.valid) throw new Error(textValidation.error || "Invalid Word report");
+      const photoValidation = await FileValidator.validatePhotoDocx(docxBuffer, batch.photos.length);
+      if (!photoValidation.valid) throw new Error(photoValidation.error || "Invalid Word report photo count");
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      const stored = TempFileStorage.saveGeneratedFile(docxBuffer, file.fileName);
+      wordSendAttempted = true;
+      await this.replyDocumentWithRetry(ctx, new InputFile(docxBuffer, stored.fileName), {
+        caption: ar
+          ? `📄 تقرير معاينة ${batch.photos.length} صورة`
+          : `📄 Inspection report: ${batch.photos.length} photos`,
+      });
+
+      // A confirmed Telegram send is final regardless of follow-up status or persistence.
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      session.batchInspection = undefined;
+      try {
+        session.history.push(
+          { role: "user", content: `تحليل دفعة صور (${batch.photos.length}) وإنشاء تقرير Word.` },
+          { role: "model", content: generated.replyText.slice(0, 3000) }
+        );
+        if (progressMessage && ctx.chat) {
+          await ctx.api.editMessageText(ctx.chat.id, progressMessage.message_id,
+            ar ? "✅ أُرسل تقرير Word." : "✅ Word report sent.").catch(() => {});
+        }
+        if (generated.replyText && this.userSessions.get(this.sessionKey(ctx)) === session) {
+          await this.replyWithRetry(ctx, generated.replyText.slice(0, 3500)).catch(() => {});
+        }
+        this.recordActivity({
+          fromUser: ctx.from?.username ? `@${ctx.from.username}` : ctx.from?.first_name || "Telegram User",
+          userInput: `Batch inspection: ${batch.photos.length} photos (word)`,
+          skillUsed: "ImageSkill + WordSkill",
+          replyPreview: generated.replyText.slice(0, 140),
+          generatedFileName: stored.fileName,
+        });
+      } catch (statusError: unknown) {
+        logger.warn("Telegram Word attachment sent; nonessential follow-up failed", {
+          error: statusError instanceof Error ? statusError.message : String(statusError),
+        });
+      }
+      return;
+    } catch (err: unknown) {
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      batch.processing = false;
+      logger.error("Telegram batch photo inspection failed", {
+        error: err instanceof Error ? err.message : String(err),
+        photoCount: batch.photos.length,
+      });
+      const ar = session.language === "ar";
+      const status = wordSendAttempted
+        ? (ar ? "لم يتأكد إرسال تقرير Word." : "Word report delivery was not confirmed.")
+        : (ar ? "تعذر تجهيز تقرير Word." : "I couldn't prepare the Word report.");
+      if (progressMessage && ctx.chat) {
+        await ctx.api.editMessageText(ctx.chat.id, progressMessage.message_id, status).catch(() => {});
+      }
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      const nextStep = wordSendAttempted
+        ? (ar ? "تأكد أولًا أن الملف لم يصلك، ثم جرّب" : "Check for an attachment before retrying with")
+        : (ar ? "جرّب" : "Retry with");
+      await this.replyWithRetry(ctx, ar
+        ? `${status} الصور ما زالت محفوظة مؤقتًا؛ ${nextStep} /finish word أو /finish photos للصور فقط.`
+        : `${status} Your batch photos are still available. ${nextStep} /finish word or use /finish photos.`);
+      return;
+    }
+  }
+
   private registerHandlers(bot: Bot) {
+    // Preserve ordinary group use with separate group state, never a user's direct-chat context.
+    bot.use(async (ctx, next) => {
+      if (!ctx.from || ctx.from.is_bot || !ctx.chat) return;
+      if (ctx.chat.type === "private" && !this.isDirectUserChat(ctx)) return;
+      await next();
+    });
+
     // Polling safety net: ensure update_id deduplication even in polling mode
     bot.use(async (ctx, next) => {
       if (this.status.mode === "polling" && ctx.update?.update_id) {
@@ -786,7 +1151,7 @@ class TelegramBotManager {
 
     // 1. /start command
     bot.command("start", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       session.activeSkill = undefined;
       this.userSessions.set(uid, session);
@@ -802,7 +1167,7 @@ class TelegramBotManager {
 
     // 2. /help command
     bot.command("help", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       await this.replyWithRetry(
         ctx,
@@ -813,6 +1178,9 @@ class TelegramBotManager {
           "/image - تحليل الصور والمخططات الهندسية\n" +
           "/voice - المساعد الصوتي وتفريغ الصوت\n" +
           "/word - توليد مستندات Word (DOCX)\n" +
+          "/batch - جمع الصور في المحادثة الخاصة\n" +
+          "/finish - الاختيار بين صور فقط أو تقرير Word\n" +
+          "/cancelbatch - إلغاء دفعة الصور\n" +
           "/excel - توليد جداول Excel (XLSX)\n" +
           "/pdf - توليد تقارير PDF رسمية\n" +
           "/ppt - توليد عروض PowerPoint (PPTX)\n" +
@@ -824,19 +1192,64 @@ class TelegramBotManager {
     });
 
     // 3. /clear command
-    bot.command("clear", async (ctx) => {
-      if (ctx.from) {
-        this.userSessions.delete(ctx.from.id);
+    bot.command("clear", (ctx) => this.clearSession(ctx));
+
+    bot.command("batch", async (ctx) => {
+      if (!this.isDirectUserChat(ctx)) {
+        await this.replyWithRetry(ctx, "ابدأ دفعة الصور من محادثتك الخاصة مع البوت. Start a photo batch in the bot’s direct chat.");
+        return;
       }
-      await this.replyWithRetry(
-        ctx,
-        "✅ تم مسح سجل المحادثة والسياق الحالي بنجاح. كيف يمكنني مساعدتك الآن؟"
-      );
+      const session = this.getSession(this.sessionKey(ctx));
+      const ar = session.language === "ar";
+      if (session.batchInspection?.processing) {
+        await this.replyWithRetry(ctx, ar ? "انتظر اكتمال الدفعة الحالية أولًا." : "Wait for the current export to finish.");
+        return;
+      }
+      const photosOnly = photosOnlyAliases.has(String(ctx.match || "").trim().toLowerCase());
+      session.batchInspection = {
+        id: crypto.randomBytes(8).toString("hex"), chatId: ctx.chat!.id,
+        photosOnly, photos: [], totalBytes: 0, pendingCaptures: 0,
+      };
+      await this.replyWithRetry(ctx, ar
+        ? `📸 أرسل صورك (حتى ${MAX_BATCH_PHOTOS} صورة)، وانتظر تأكيد كل صورة، ثم اكتب /finish. للإلغاء: /cancelbatch.`
+        : `📸 Send up to ${MAX_BATCH_PHOTOS} photos. Wait for each receipt, then use /finish. To cancel: /cancelbatch.`);
+    });
+
+    bot.command("finish", async (ctx) => {
+      if (!this.isDirectUserChat(ctx)) return;
+      const session = this.userSessions.get(this.sessionKey(ctx));
+      const batch = session?.batchInspection;
+      if (!session || !batch || !this.currentInspectionBatch(ctx, session, batch)) {
+        await this.replyWithRetry(ctx, "لا توجد دفعة نشطة. ابدأ بـ /batch. No active batch; use /batch.");
+        return;
+      }
+      const choice = String(ctx.match || "").trim().toLowerCase();
+      if (photosOnlyAliases.has(choice) || (!choice && batch.photosOnly)) {
+        await this.processPhotosOnlyBatch(ctx, session);
+      } else if (!batch.photosOnly && wordReportAliases.has(choice)) {
+        await this.processWordInspectionBatch(ctx, session);
+      } else {
+        await this.showInspectionFinishChoices(ctx, session);
+      }
+    });
+
+    bot.command("cancelbatch", async (ctx) => {
+      if (!this.isDirectUserChat(ctx)) return;
+      const session = this.userSessions.get(this.sessionKey(ctx));
+      const batch = session?.batchInspection;
+      if (!session || !batch || !this.currentInspectionBatch(ctx, session, batch)) return;
+      const ar = session.language === "ar";
+      if (batch.processing) {
+        await this.replyWithRetry(ctx, ar ? "انتظر انتهاء التصدير قبل الإلغاء." : "Wait for the export to finish before canceling.");
+        return;
+      }
+      session.batchInspection = undefined;
+      await this.replyWithRetry(ctx, ar ? "أُلغيت دفعة الصور." : "Photo batch canceled.");
     });
 
     // 4. /history command
     bot.command("history", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.userSessions.get(uid);
       if (!session || session.history.length === 0) {
         await this.replyWithRetry(ctx, "📜 لا توجد رسائل سابقة مسجلة في هذه الجلسة.");
@@ -851,7 +1264,7 @@ class TelegramBotManager {
 
     // 5. /settings command
     bot.command("settings", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       const settingsKb = new InlineKeyboard()
         .text("العربية (Default) 🇪🇬🇸🇦", "lang_ar")
@@ -867,7 +1280,7 @@ class TelegramBotManager {
 
     // 6. Mode-switching commands (/chat, /document, /image, /voice)
     bot.command("chat", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       session.activeSkill = "ChatSkill";
       this.userSessions.set(uid, session);
@@ -875,7 +1288,7 @@ class TelegramBotManager {
     });
 
     bot.command("document", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       session.activeSkill = "DocumentSkill";
       this.userSessions.set(uid, session);
@@ -886,7 +1299,7 @@ class TelegramBotManager {
     });
 
     bot.command("image", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       session.activeSkill = "ImageSkill";
       this.userSessions.set(uid, session);
@@ -897,7 +1310,7 @@ class TelegramBotManager {
     });
 
     bot.command("voice", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       session.activeSkill = "VoiceSkill";
       this.userSessions.set(uid, session);
@@ -910,7 +1323,7 @@ class TelegramBotManager {
     // 7. File Generation commands (/word, /excel, /pdf, /ppt)
     const registerGeneratorCmd = (cmdName: string, skillName: string, promptHint: string) => {
       bot.command(cmdName, async (ctx) => {
-        const uid = ctx.from?.id || 0;
+        const uid = this.sessionKey(ctx);
         const session = this.getSession(uid);
         const inlineArg = (ctx.match || "").trim();
 
@@ -983,12 +1396,27 @@ class TelegramBotManager {
     // 8. Interactive Inline Menu Callbacks (13 Buttons)
     bot.on("callback_query:data", async (ctx) => {
       const data = ctx.callbackQuery.data;
-      const uid = ctx.from.id;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       await withRetry(() => ctx.answerCallbackQuery(), {
         label: "telegram:answerCallbackQuery",
         maxAttempts: 2,
       }).catch(() => {});
+
+      const finishChoice = /^inspection:([a-f0-9]{16}):(photos|word)$/.exec(data);
+      if (finishChoice) {
+        if (!this.isDirectUserChat(ctx)) return;
+        const batch = session.batchInspection;
+        if (!batch || batch.id !== finishChoice[1] || !this.currentInspectionBatch(ctx, session, batch)) {
+          await this.replyWithRetry(ctx, session.language === "ar"
+            ? "انتهت هذه الدفعة. استخدم /finish للدفعة الحالية."
+            : "That batch ended. Use /finish for the current batch.");
+          return;
+        }
+        if (finishChoice[2] === "photos") await this.processPhotosOnlyBatch(ctx, session);
+        else if (!batch.photosOnly) await this.processWordInspectionBatch(ctx, session);
+        return;
+      }
 
       if (data === "lang_ar" || data === "lang_en") {
         session.language = data === "lang_en" ? "en" : "ar";
@@ -1004,8 +1432,7 @@ class TelegramBotManager {
       }
 
       if (data === "cmd_clear") {
-        this.userSessions.delete(uid);
-        await this.replyWithRetry(ctx, "✅ تم مسح الذاكرة وسجل المحادثة بنجاح.");
+        await this.clearSession(ctx);
         return;
       }
 
@@ -1091,10 +1518,34 @@ class TelegramBotManager {
 
     // 9. Universal Multimodal Message Handler (Text, Documents, Photos, Voice, Audio, Video)
     bot.on("message", async (ctx) => {
-      const uid = ctx.from?.id || 0;
+      const uid = this.sessionKey(ctx);
       const session = this.getSession(uid);
       const msg = ctx.message;
       const text = msg.text || msg.caption || "";
+
+      const batch = session.batchInspection;
+      if (batch) {
+        if (!this.currentInspectionBatch(ctx, session, batch)) return;
+        const image = msg.photo?.at(-1);
+        const doc = msg.document;
+        try {
+          if (image) {
+            await this.captureInspectionPhoto(ctx, session, image.file_id, "inspection.jpg", "image/jpeg", msg.caption);
+          } else if (doc?.mime_type?.startsWith("image/")) {
+            await this.captureInspectionPhoto(ctx, session, doc.file_id, doc.file_name || "inspection.jpg", doc.mime_type, msg.caption);
+          } else {
+            await this.replyWithRetry(ctx, session.language === "ar"
+              ? "دفعة الصور تقبل الصور فقط. استخدم /finish عند الانتهاء أو /cancelbatch للإلغاء."
+              : "This batch accepts only photos. Use /finish when done, or /cancelbatch to cancel.");
+          }
+        } catch {
+          if (!this.currentInspectionBatch(ctx, session, batch)) return;
+          await this.replyWithRetry(ctx, session.language === "ar"
+            ? "تعذر استلام الصورة. جرّب إرسالها مرة أخرى."
+            : "Could not receive that photo. Try sending it again.");
+        }
+        return;
+      }
 
       let fileBase64: string | undefined;
       let fileMimeType: string | undefined;
@@ -1146,6 +1597,7 @@ class TelegramBotManager {
           ),
         });
 
+        if (this.userSessions.get(uid) !== session) return;
         session.history.push({ role: "user", content: text || `[${fileName || "Media"}]` });
         session.history.push({ role: "model", content: res.replyText });
         if (session.history.length > 30) {
