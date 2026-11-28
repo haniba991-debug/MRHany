@@ -5,6 +5,10 @@ import { serverGemini } from "../ai/gemini.service";
 import { agentOrchestrator } from "../agents/orchestrator";
 import { DocumentParser } from "../documents/document.parser";
 import { DocxGenerator } from "../generators/docx.generator";
+import {
+  generateRoomInspectionWord, ROOM_REPORT_MAX_BYTES, ROOM_REPORT_MAX_PHOTOS,
+  ROOM_REPORT_NOTE_LIMIT, type RoomInspectionSection,
+} from "../generators/room-inspection.generator";
 import { FileValidator } from "../generators/file-validator";
 import { TempFileStorage } from "../generators/file-storage";
 import { logger } from "../utils/logger";
@@ -60,7 +64,11 @@ interface TelegramUserSession {
     id: string;
     chatId: number;
     photosOnly?: boolean;
-    photos: Array<{ buffer: Buffer; fileName: string; mimeType: string; note?: string }>;
+    rooms?: { title?: string; section?: RoomInspectionSection };
+    photos: Array<{
+      buffer: Buffer; fileName: string; mimeType: string; note?: string;
+      roomEvidence?: { messageId: number; section: RoomInspectionSection; width: number; height: number };
+    }>;
     totalBytes: number;
     pendingCaptures: number;
     templateText?: string;
@@ -95,6 +103,7 @@ class TelegramBotManager {
   private deduplicator = new UpdateDeduplicator();
   private inFlightTasks = new Set<Promise<void>>();
   private isDraining = false;
+  private roomExportInProgress = false;
 
   private status: TelegramBotStatus = {
     connected: false,
@@ -440,6 +449,7 @@ class TelegramBotManager {
             { command: "history", description: "سجل المحادثات / View conversation history" },
             { command: "memory", description: "ما الذي يتذكره البوت / View long-term memory" },
             { command: "batch", description: "بدء تجميع صور الفحص / Start a photo inspection batch" },
+            { command: "room", description: "تحديد الغرفة والعنصر / Set room and item" },
             { command: "finish", description: "تحليل الصور وإصدار التقرير / Finish batch and create report" },
             { command: "cancelbatch", description: "إلغاء تجميع الصور / Cancel photo batch" },
             { command: "saveref", description: "حفظ ملف كنموذج مرجعي / Save a report template" },
@@ -1060,10 +1070,26 @@ class TelegramBotManager {
       return;
     }
     const ar = session.language === "ar";
-    if (batch.photos.length + batch.pendingCaptures >= MAX_BATCH_PHOTOS) {
+    const photoLimit = batch.rooms ? ROOM_REPORT_MAX_PHOTOS : MAX_BATCH_PHOTOS;
+    const roomSection = batch.rooms?.section;
+    const messageId = ctx.message?.message_id;
+    const roomNote = note?.trim();
+    if (batch.rooms && (!roomSection || messageId === undefined)) {
       await this.replyWithRetry(ctx, ar
-        ? `حد الدفعة ${MAX_BATCH_PHOTOS} صورة، بما فيها الصور قيد الاستلام. بعد اكتمال الاستلام اكتب /finish.`
-        : `The batch limit is ${MAX_BATCH_PHOTOS} photos, including pending uploads. Use /finish after all receipts arrive.`);
+        ? "الصورة لم تُضف. حدّد الغرفة والعنصر أولًا: /room 708 | الدولاب ثم أعد إرسالها."
+        : "Photo not added. Set the room and item first: /room 708 | Wardrobe, then resend.");
+      return;
+    }
+    if (batch.rooms && [...(roomNote ?? "")].length > ROOM_REPORT_NOTE_LIMIT) {
+      await this.replyWithRetry(ctx, ar
+        ? `الصورة لم تُضف. اختصر الملاحظة إلى ${ROOM_REPORT_NOTE_LIMIT} حرفًا ثم أعد إرسالها.`
+        : `Photo not added. Shorten its caption to ${ROOM_REPORT_NOTE_LIMIT} characters, then resend.`);
+      return;
+    }
+    if (batch.photos.length + batch.pendingCaptures >= photoLimit) {
+      await this.replyWithRetry(ctx, ar
+        ? `حد الدفعة ${photoLimit} صورة، بما فيها الصور قيد الاستلام. بعد اكتمال الاستلام اكتب /finish.`
+        : `The batch limit is ${photoLimit} photos, including pending uploads. Use /finish after all receipts arrive.`);
       return;
     }
 
@@ -1076,11 +1102,12 @@ class TelegramBotManager {
     batch.pendingCaptures++;
     try {
       const buffer = await this.downloadTelegramFile(fileId);
-      const optimized = await sharp(buffer, { limitInputPixels: 40_000_000 })
+      const roomPhotoSize = batch.rooms ? 1000 : 1200;
+      const { data: optimized, info: { width, height } } = await sharp(buffer, { limitInputPixels: 40_000_000 })
         .rotate()
-        .resize({ width: 1200, height: 1200, fit: "inside", withoutEnlargement: true })
-        .jpeg({ quality: 72, mozjpeg: true })
-        .toBuffer();
+        .resize({ width: roomPhotoSize, height: roomPhotoSize, fit: "inside", withoutEnlargement: true })
+        .jpeg({ quality: batch.rooms ? 68 : 72, mozjpeg: true })
+        .toBuffer({ resolveWithObject: true });
       if (!this.currentInspectionBatch(ctx, session, batch)) {
         await this.replyWithRetry(ctx, ar
           ? "لم تُضف هذه الصورة لأن الدفعة الأصلية انتهت. أعد إرسالها للدفعة الحالية."
@@ -1093,17 +1120,24 @@ class TelegramBotManager {
           : "Could not compress this photo enough. Try a smaller or lower-resolution image.");
         return;
       }
-      if (batch.totalBytes + optimized.length > 45 * 1024 * 1024) {
+      const byteLimit = batch.rooms ? ROOM_REPORT_MAX_BYTES : 45 * 1024 * 1024;
+      if (batch.totalBytes + optimized.length > byteLimit) {
+        const mb = byteLimit / (1024 * 1024);
         await this.replyWithRetry(ctx, ar
-          ? "وصلت الدفعة إلى حد 45 ميجابايت بعد الضغط. لم تُضف هذه الصورة."
-          : "This photo was not added because the batch is capped at 45 MB after compression.");
+          ? `لم تُضف هذه الصورة لأنها تتجاوز حد الدفعة ${mb} ميجابايت بعد الضغط. صدّر الدفعة وأرسل الباقي في دفعة جديدة.`
+          : `Photo not added: it exceeds the ${mb} MB compressed batch limit. Export this batch and start another for the rest.`);
         return;
       }
-      batch.photos.push({ buffer: optimized, fileName: fileName.slice(0, 120), mimeType: "image/jpeg", note: batch.photosOnly ? undefined : note?.slice(0, 500) });
+      batch.photos.push({
+        buffer: optimized, fileName: fileName.slice(0, 120), mimeType: "image/jpeg",
+        note: batch.rooms ? roomNote : batch.photosOnly ? undefined : note?.slice(0, 500),
+        ...(roomSection && messageId !== undefined && { roomEvidence: { section: roomSection, messageId, width, height } }),
+      });
       batch.totalBytes += optimized.length;
+      const sectionLabel = roomSection ? ` (${roomSection.room} | ${roomSection.item})` : "";
       await this.replyWithRetry(ctx, ar
-        ? `📸 تم استلام الصورة ${batch.photos.length}/${MAX_BATCH_PHOTOS}.`
-        : `📸 Received photo ${batch.photos.length}/${MAX_BATCH_PHOTOS}.`);
+        ? `📸 تم استلام الصورة ${batch.photos.length}/${photoLimit}${sectionLabel}.`
+        : `📸 Received photo ${batch.photos.length}/${photoLimit}${sectionLabel}.`);
     } finally {
       batch.pendingCaptures--;
     }
@@ -1165,6 +1199,52 @@ class TelegramBotManager {
       await this.replyWithRetry(ctx, ar
         ? "تعذر تجهيز الملف الآن. الصور محفوظة مؤقتًا؛ جرّب /finish photos مجددًا أو /cancelbatch للإلغاء."
         : "Could not prepare the file. Your photos are still in this batch; retry /finish photos or cancel with /cancelbatch.");
+    }
+  }
+
+  private async processRoomReportBatch(ctx: Context, session: TelegramUserSession): Promise<void> {
+    const batch = session.batchInspection;
+    if (!batch?.rooms || !this.currentInspectionBatch(ctx, session, batch)) return;
+    const ar = session.language === "ar";
+    if (batch.pendingCaptures) return this.replyInspectionCapturesPending(ctx, session.language);
+    if (batch.processing || !batch.photos.length) {
+      await this.replyWithRetry(ctx, batch.processing
+        ? (ar ? "جاري تجهيز التقرير بالفعل." : "The report is already being prepared.")
+        : (ar ? "حدّد الغرفة والعنصر بـ /room ثم أرسل الصور قبل /finish." : "Set the room and item with /room and send photos before /finish."));
+      return;
+    }
+
+    if (this.roomExportInProgress) {
+      await this.replyWithRetry(ctx, ar
+        ? "في تقرير غرف آخر قيد التجهيز. صورك محفوظة؛ جرّب /finish بعد قليل."
+        : "Another room report is being prepared. Your photos are still saved; retry /finish shortly.");
+      return;
+    }
+    batch.processing = true;
+    this.roomExportInProgress = true;
+    try {
+      await this.replyWithRetry(ctx, ar ? "⏳ بجمع الصور في ملف Word." : "⏳ Arranging the photos in Word.").catch(() => {});
+      const buffer = await generateRoomInspectionWord(batch.photos.map(photo => {
+        if (!photo.roomEvidence) throw new Error("Room report photo is missing its section");
+        return { ...photo.roomEvidence, buffer: photo.buffer, note: photo.note };
+      }), batch.rooms.title, ar);
+      if (buffer.length > 45 * 1024 * 1024) throw new Error("Room DOCX exceeds upload limit");
+      const validation = await FileValidator.validatePhotoDocx(buffer, batch.photos.length);
+      if (!validation.valid) throw new Error(validation.error || "Could not validate the room report");
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      await this.replyDocumentWithRetry(ctx, new InputFile(buffer, ar ? "تقرير-ملاحظات-الغرف.docx" : "room-inspection-report.docx"));
+      if (this.currentInspectionBatch(ctx, session, batch)) session.batchInspection = undefined;
+    } catch (error: unknown) {
+      if (!this.currentInspectionBatch(ctx, session, batch)) return;
+      batch.processing = false;
+      logger.error("Telegram room report DOCX export failed", {
+        error: error instanceof Error ? error.message : String(error), photoCount: batch.photos.length,
+      });
+      await this.replyWithRetry(ctx, ar
+        ? "ملف تقرير الغرف لم يُرسل. الصور ما زالت في الدفعة الحالية؛ جرّب /finish مرة أخرى."
+        : "The room report wasn't sent. Your photos are still in this batch; retry /finish.");
+    } finally {
+      this.roomExportInProgress = false;
     }
   }
 
@@ -1487,6 +1567,8 @@ class TelegramBotManager {
           "/ppt - توليد عروض PowerPoint (PPTX)\n" +
           "/batch - تجميع حتى 300 صورة للمعاينة\n" +
           "/batch photos - بدء دفعة صور فقط بدون تحليل\n" +
+          "/batch rooms - تقرير Word مقسّم حسب الغرفة والعنصر\n" +
+          "/room 708 | الدولاب - تحديد الغرفة والعنصر للصور التالية\n" +
           "/finish - اختيار صور فقط أو تقرير Word\n" +
           "/finish photos|word|excel|pdf - تجهيز ملف الدفعة\n" +
           "/cancelbatch - إلغاء دفعة الصور\n" +
@@ -1549,21 +1631,42 @@ class TelegramBotManager {
         await this.replyWithRetry(ctx, ar ? "انتظر اكتمال الدفعة الحالية أولاً." : "Wait for the current batch to complete first.");
         return;
       }
-      const photosOnly = photosOnlyAliases.has(String(ctx.match || "").trim().toLowerCase());
+      const batchArgs = String(ctx.match || "").trim();
+      const roomsMode = /^rooms(?:\s+([\s\S]+))?$/iu.exec(batchArgs);
+      const photosOnly = photosOnlyAliases.has(batchArgs.toLowerCase());
+      const existing = session.batchInspection;
+      if ((roomsMode || existing?.rooms) && existing && (existing.photos.length || existing.pendingCaptures)) {
+        await this.replyWithRetry(ctx, ar
+          ? "عندك دفعة فيها صور بالفعل. صدّرها بـ /finish أو ألغها بـ /cancelbatch قبل بدء دفعة جديدة."
+          : "You already have a photo batch. Export it with /finish or discard it with /cancelbatch before starting a new one.");
+        return;
+      }
+      const title = roomsMode?.[1]?.trim();
+      if (title && [...title].length > 90) {
+        await this.replyWithRetry(ctx, ar ? "اختصر عنوان التقرير إلى 90 حرفًا." : "Use a title of up to 90 characters.");
+        return;
+      }
       session.awaitingReference = false;
       session.batchInspection = {
         id: crypto.randomBytes(8).toString("hex"),
         chatId: ctx.chat!.id,
         photosOnly,
+        ...(roomsMode && { rooms: { title } }),
         photos: [],
         totalBytes: 0,
         pendingCaptures: 0,
-        ...(!photosOnly && {
+        ...(!photosOnly && !roomsMode && {
           templateText: session.referenceTemplate?.blueprint || DEFAULT_ROOM_DEFECTS_REFERENCE,
           templateFileName: session.referenceTemplate?.fileName || "نموذج تقرير ملاحظات الغرف",
         }),
       };
       this.chatSessions(uid).set(uid, session);
+      if (roomsMode) {
+        await this.replyWithRetry(ctx, ar
+          ? `بدأ تقرير الغرف. اكتب مثلًا /room 708 | الدولاب، ثم ابعت الصور مع ملاحظة لكل صورة لو حابب. استنى تأكيد الاستلام قبل تغيير الغرفة أو العنصر. كرّر /room للقسم التالي، وبعدها /finish. حد الدفعة ${ROOM_REPORT_MAX_PHOTOS} صورة أو 18 ميجابايت بعد الضغط، والصور محفوظة مؤقتًا.`
+          : `Room report started. Use /room 708 | Wardrobe, then send photos with optional captions. Wait for receipts before switching the room or item. Repeat /room for each section, then /finish. Up to ${ROOM_REPORT_MAX_PHOTOS} photos or 18 MB compressed per temporary batch.`);
+        return;
+      }
       const instructions = photosOnly
         ? (ar ? "دفعة صور فقط (بدون تحليل). بعد إرسال الصور اكتب /finish photos."
               : "Photos-only batch (no analysis). After sending your photos, use /finish photos.")
@@ -1574,10 +1677,46 @@ class TelegramBotManager {
         : `📸 Send up to ${MAX_BATCH_PHOTOS} photos or albums, up to 45 MB after compression. ${instructions} To cancel: /cancelbatch.`);
     });
 
+    bot.command("room", async (ctx) => {
+      if (!this.isDirectUserChat(ctx)) return this.replyPrivateOnly(ctx);
+      const session = this.getSession(ctx.from!.id);
+      const ar = session.language === "ar";
+      const batch = session.batchInspection;
+      if (!batch?.rooms || !this.currentInspectionBatch(ctx, session, batch)) {
+        await this.replyWithRetry(ctx, ar ? "ابدأ تقرير الغرف بـ /batch rooms أولًا." : "Start a room report with /batch rooms first.");
+        return;
+      }
+      if (batch.processing || batch.pendingCaptures) {
+        await this.replyWithRetry(ctx, ar
+          ? "استنى تأكيد استلام الصور أو اكتمال التقرير قبل تغيير الغرفة أو العنصر."
+          : "Wait for photo receipts or for the export to finish before switching sections.");
+        return;
+      }
+      const parts = String(ctx.match || "").split("|").map(part =>
+        part.replace(/[\u0000-\u001F\u007F-\u009F\u202A-\u202E\u2066-\u2069]+/gu, " ").replace(/\s+/gu, " ").trim());
+      const [room, item] = parts;
+      if (parts.length !== 2 || !room || !item || [...room].length > 24 || [...item].length > 48) {
+        await this.replyWithRetry(ctx, ar
+          ? "اكتب رقم الغرفة ثم | ثم العنصر. مثال: /room 708 | باب الحمام"
+          : "Use a room label, then |, then an item. Example: /room 708 | Bathroom Door");
+        return;
+      }
+      batch.rooms.section = { room, item };
+      await this.replyWithRetry(ctx, ar
+        ? `الصور التالية: ${room} | ${item}.`
+        : `Next photos: ${room} | ${item}.`);
+    });
+
     bot.command("saveref", async (ctx) => {
       if (!this.isDirectUserChat(ctx)) return this.replyPrivateOnly(ctx);
       const uid = this.chatSessionKey(ctx);
       const session = this.getSession(uid);
+      if (session.batchInspection?.rooms) {
+        await this.replyWithRetry(ctx, session.language === "ar"
+          ? "أنه تقرير الغرف بـ /finish أو /cancelbatch قبل حفظ مرجع آخر."
+          : "Finish the room report with /finish or /cancelbatch before saving another reference.");
+        return;
+      }
       session.awaitingReference = true;
       this.chatSessions(uid).set(uid, session);
       await this.replyWithRetry(
@@ -1617,6 +1756,14 @@ class TelegramBotManager {
       }
       const ar = session.language === "ar";
       const formatText = String(ctx.match || "").trim().toLowerCase();
+      if (batch.rooms) {
+        if (formatText && formatText !== "rooms" && inspectionFormatAliases.get(formatText) !== "word") {
+          await this.replyWithRetry(ctx, ar ? "تقرير الغرف بصيغة Word. استخدم /finish." : "The room report is a Word file. Use /finish.");
+          return;
+        }
+        await this.processRoomReportBatch(ctx, session);
+        return;
+      }
       if (photosOnlyAliases.has(formatText) || (!formatText && batch.photosOnly)) {
         await this.processPhotosOnlyBatch(ctx, session);
         return;
@@ -1918,7 +2065,7 @@ class TelegramBotManager {
       const msg = ctx.message;
       const text = msg.text || msg.caption || "";
 
-      if (this.isCreatorQuestion(text)) {
+      if (!session.batchInspection?.rooms && this.isCreatorQuestion(text)) {
         await this.replyWithRetry(
           ctx,
           session.language === "en"
@@ -1933,6 +2080,13 @@ class TelegramBotManager {
         await this.replyWithRetry(ctx, session.language === "ar"
           ? "دفعة «صور فقط» تقبل الصور دون تحليل. أرسل صورة أو اكتب /finish photos."
           : "A photos-only batch accepts images without analysis. Send a photo or use /finish photos.");
+        return;
+      }
+
+      if (session.batchInspection?.rooms && !msg.photo?.length && !msg.document?.mime_type?.startsWith("image/")) {
+        await this.replyWithRetry(ctx, session.language === "ar"
+          ? "تقرير الغرف يقبل الصور. حدّد القسم بـ /room ثم أرسل الصور أو اكتب /finish."
+          : "The room report accepts photos. Set the section with /room, send photos, or use /finish.");
         return;
       }
 
