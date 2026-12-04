@@ -95,6 +95,21 @@ export class FileGenerationAgent {
       return { isFileRequest: true, fileType: "excel", skillName: "ExcelSkill" };
     }
 
+    // Infer a useful default format when the user asks for an artifact but does
+    // not name DOCX/XLSX/PDF. Data-heavy requests become workbooks; narrative
+    // reports and documents become Word files.
+    const isGenericArtifactRequest =
+      hasActionIntent &&
+      /(\b(file|document|report|template|spreadsheet|sheet|table|budget|inventory|expenses|sales|payroll|invoice)\b|ملف|مستند|تقرير|نموذج|كشف|جدول|ميزانية|موازنة|مصروفات|مبيعات|مخزون|رواتب|فواتير)/i.test(p);
+    if (isGenericArtifactRequest) {
+      const isDataArtifact =
+        /(\b(spreadsheet|sheet|table|budget|inventory|expenses|payroll|invoice|data)\b|جدول|كشف|ميزانية|موازنة|مصروفات|مخزون|رواتب|فواتير|بيانات)/i.test(p) &&
+        !/(\breport\b|تقرير)/i.test(p);
+      return isDataArtifact
+        ? { isFileRequest: true, fileType: "excel", skillName: "ExcelSkill" }
+        : { isFileRequest: true, fileType: "word", skillName: "WordSkill" };
+    }
+
     return { isFileRequest: false };
   }
 
@@ -141,7 +156,9 @@ export class FileGenerationAgent {
     history?: Array<{ role: "user" | "model"; content: string }>;
     fileBase64?: string;
     fileMimeType?: string;
+    photoInspectionWord?: boolean;
   }): Promise<FileAgentExecutionResult> {
+    const photoInspectionWord = params.fileType === "word" && params.photoInspectionWord === true;
     const isAr = params.language === "ar" || /[\u0600-\u06FF]/.test(params.prompt);
     const targetLang: "ar" | "en" = isAr ? "ar" : "en";
     const skillMap: Record<SupportedFileFormat, string> = {
@@ -210,6 +227,8 @@ export class FileGenerationAgent {
       const promptForAttempt =
         attempt === 1
           ? cleanPrompt
+          : photoInspectionWord
+            ? `${cleanPrompt}\n[VALIDATION FIX: Previous attempt failed with "${lastError}". Correct the document structure without adding unsupported findings. Zero inspection rows are valid when none are supported.]`
           : `${cleanPrompt}\n[IMPORTANT VALIDATION FIX REQUIRED: Previous attempt failed with "${lastError}". Ensure all required tables, rows, and working "=...{ROW}" Excel formulas are included.]`;
 
       const { spec, modelUsed, tokensUsed } = await serverGemini.generateStructuredFileSpec({
@@ -219,6 +238,7 @@ export class FileGenerationAgent {
         conversationContext,
         imageBase64: params.fileBase64,
         imageMimeType: params.fileMimeType,
+        ...(photoInspectionWord && { photoInspectionWord: true }),
       });
       totalTokens += tokensUsed;
 
